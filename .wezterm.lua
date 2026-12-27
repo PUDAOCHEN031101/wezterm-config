@@ -4,11 +4,12 @@
 --
 -- 若调试/编辑本文件时「错误弹窗叠很多层、不自动关」：多半是自动重载 + 配置语法错误。
 -- 已关闭自动重载；改完配置后按 Ctrl+Shift+R（已显式绑定 ReloadConfiguration）或重启 WezTerm。
--- 实际生效的配置文件是 %USERPROFILE%\.wezterm.lua；若你在仓库里改 e:\WezTerm\.wezterm.lua，请同步到用户目录。
+-- Copy the edited configuration to %USERPROFILE%\.wezterm.lua before reloading.
 -- 勿再使用 visual_bell = 'EaseInOut' 字符串（会整份配置报错）。
 -- CONFIG_REV=20260415 已移除无效项：visual_bell 字符串、colors.scrollbar_track（若报错仍提这两项=读到旧文件或未重启）
 
 local WSL_DISTRO = 'Ubuntu'
+local WSL_HOME = '/home/example'  -- Set this to your WSL home directory before deployment.
 
 local wezterm = require 'wezterm'
 local act = wezterm.action
@@ -19,68 +20,146 @@ local config = wezterm.config_builder and wezterm.config_builder() or {}
 -- ── 工作区与布局管理 ──
 local WORKSPACE_FILE = wezterm.home_dir .. '/.wezterm_workspaces.json'
 
--- 记录当前工作区元数据；恢复阶段目前只尝试使用首个标签、首个窗格的 cwd
-local function save_workspace_layout()
+-- Always close the handle, including after a raised error or a failed write.
+local function with_file(file, operation)
+  local ok, value, reason = pcall(operation, file)
+  local closed, close_error = file:close()
+  if not ok then error(value) end
+  assert(value, reason)
+  assert(closed, close_error)
+  return value
+end
+
+local function read_workspace_file(path)
+  local file, message, code = io.open(path, 'r')
+  if not file then
+    -- ENOENT means first save. Permission and other read errors must stop a save.
+    if code == 2 or (not message and not code) then return nil end
+    error(message)
+  end
+  return with_file(file, function(handle) return handle:read('*all') end)
+end
+
+local function read_workspace_layouts()
+  local content = read_workspace_file(WORKSPACE_FILE)
+  if not content then return {} end
+  local saved = wezterm.json_parse(content)
+  assert(type(saved) == 'table', 'Invalid workspace document')
+  for name, layout in pairs(saved) do
+    assert(type(name) == 'string' and type(layout) == 'table', 'Invalid workspace record')
+  end
+  return saved, content
+end
+
+-- The chooser can still switch to a named workspace if its history is unreadable.
+local function available_layouts()
+  local ok, saved = pcall(read_workspace_layouts)
+  if ok then return saved end
+  wezterm.log_error('无法读取工作区记录 ' .. tostring(saved))
+  return {}
+end
+
+local function workspace_cwd(value)
+  if type(value) == 'table' then value = value.file_path end
+  if type(value) == 'userdata' then value = tostring(value) end
+  if type(value) == 'string' and value ~= '' then return value end
+end
+
+local function current_layout()
   local workspace_name = mux.get_active_workspace()
-  local all_windows = mux.all_windows()
-  local layout_data = {}
-  
-  for _, window in ipairs(all_windows) do
+  assert(type(workspace_name) == 'string' and workspace_name ~= '', 'No active workspace')
+  for _, window in ipairs(mux.all_windows()) do
     if window:get_workspace() == workspace_name then
       local tabs = {}
       for _, tab in ipairs(window:tabs()) do
         local panes_info = {}
         for _, pane in ipairs(tab:panes()) do
           local info = {
-            cwd = pane:get_current_working_dir(),
+            cwd = workspace_cwd(pane:get_current_working_dir()),
             domain = pane:get_domain_name(),
           }
           table.insert(panes_info, info)
         end
         table.insert(tabs, { panes = panes_info })
       end
-      layout_data = { workspace = workspace_name, tabs = tabs }
-      break
+      return { workspace = workspace_name, tabs = tabs }
     end
   end
-  
-  -- 读取现有数据并更新
-  local file = io.open(WORKSPACE_FILE, 'r')
-  local saved = {}
-  if file then
-    local content = file:read('*all')
-    file:close()
-    saved = wezterm.json_parse(content) or {}
+  error('No window in the active workspace')
+end
+
+local function publish_layouts(staged, original)
+  assert(read_workspace_file(WORKSPACE_FILE) == original, 'Workspace file changed during save')
+  local replaced, message = os.rename(staged, WORKSPACE_FILE)
+  if replaced then return end
+  if not original or not (wezterm.target_triple or ''):find('windows', 1, true) then
+    error(message)
   end
-  
-  saved[workspace_name] = layout_data
-  
-  file = io.open(WORKSPACE_FILE, 'w')
-  if file then
-    file:write(wezterm.json_encode(saved))
-    file:close()
+
+  -- Windows rename may refuse an existing destination. Keep the old file until
+  -- the fully written replacement is in place, and roll back a failed rename.
+  local backup = staged .. '.bak'
+  assert(not read_workspace_file(backup), 'Workspace backup already exists')
+  assert(os.rename(WORKSPACE_FILE, backup))
+  local ok, published, reason = pcall(os.rename, staged, WORKSPACE_FILE)
+  if not ok or not published then
+    assert(os.rename(backup, WORKSPACE_FILE), 'Original workspace file retained at ' .. backup)
+    error(ok and reason or published)
+  end
+  if not os.remove(backup) then wezterm.log_warn('工作区旧记录仍保存在 ' .. backup) end
+end
+
+local function write_layouts()
+  local layout = current_layout()
+  local saved, original = read_workspace_layouts()
+  saved[layout.workspace] = layout
+  local encoded = wezterm.json_encode(saved)
+  assert(type(encoded) == 'string' and encoded ~= '', 'Invalid workspace encoding')
+
+  local staged = WORKSPACE_FILE .. '.tmp-' .. os.time() .. '-' .. math.random(1000000000)
+  assert(not read_workspace_file(staged), 'Workspace staging file already exists')
+  local file = assert(io.open(staged, 'w'))
+  local ok, reason = pcall(function()
+    with_file(file, function(handle)
+      assert(handle:write(encoded))
+      return handle:flush()
+    end)
+    assert(read_workspace_file(staged) == encoded, 'Incomplete workspace write')
+    publish_layouts(staged, original)
+  end)
+  if not ok then
+    os.remove(staged)
+    error(reason)
+  end
+end
+
+local function save_workspace_layout()
+  local ok, reason = pcall(write_layouts)
+  if not ok then
+    wezterm.log_error('工作区记录失败 ' .. tostring(reason))
+    return false
+  end
+  wezterm.log_info('工作区信息已记录')
+  return true
+end
+
+local function save_and_close(window, pane)
+  if save_workspace_layout() then
+    window:perform_action(act.CloseCurrentWindow { confirm = false }, pane)
   end
 end
 
 -- 读取工作区的首个 cwd；不会重建完整标签、分屏或进程
 local function restore_workspace_layout(workspace_name)
-  local file = io.open(WORKSPACE_FILE, 'r')
-  if not file then return false end
-  
-  local content = file:read('*all')
-  file:close()
-  
-  local saved = wezterm.json_parse(content) or {}
-  local layout = saved[workspace_name]
-  
-  if not layout or not layout.tabs then return false end
+  local layout = available_layouts()[workspace_name]
+  if not layout or type(layout.tabs) ~= 'table' then return false end
   
   -- 恢复到第一个标签的第一个目录
   local first_tab = layout.tabs[1]
-  if first_tab and first_tab.panes and first_tab.panes[1] then
-    local pane_info = first_tab.panes[1]
-    if pane_info.cwd then
-      local path = tostring(pane_info.cwd):gsub('file://', ''):gsub('///', '/')
+  if type(first_tab) == 'table' and type(first_tab.panes) == 'table' and type(first_tab.panes[1]) == 'table' then
+    local cwd = workspace_cwd(first_tab.panes[1].cwd)
+    if cwd then
+      local path = cwd:gsub('file://', ''):gsub('///', '/')
       return path
     end
   end
@@ -89,18 +168,21 @@ end
 
 -- 获取所有保存的工作区列表
 local function get_saved_workspaces()
-  local file = io.open(WORKSPACE_FILE, 'r')
-  if not file then return {} end
-  
-  local content = file:read('*all')
-  file:close()
-  
-  local saved = wezterm.json_parse(content) or {}
   local workspaces = {}
-  for name, _ in pairs(saved) do
+  for name in pairs(available_layouts()) do
     table.insert(workspaces, name)
   end
   return workspaces
+end
+
+local workspace_presets = { { 'c', 'coding' }, { 'd', 'docs' }, { 's', 'server' } }
+local function workspace_choice(saved, line)
+  local index = tonumber(line)
+  if index and index > 0 and index <= #saved then return saved[index] end
+  for _, preset in ipairs(workspace_presets) do
+    if line == preset[1] or line == preset[1]:upper() then return preset[2] end
+  end
+  return line
 end
 
 -- ── 第五优先级：按路径切换强调色（子串匹配，先匹配先生效；ROS/多环境目录可在此加规则）──
@@ -243,7 +325,7 @@ config.colors = {
 config.enable_scroll_bar = true
 
 -- ── WSL2 默认启动 ──
--- 使用原生 WSL 域作为默认域；显式设置 WSL 域 default_cwd，避免继承 Windows 当前目录落到 /mnt/c/Users/lenovo
+-- Set the initial WSL directory explicitly to avoid inheriting a Windows path.
 config.default_domain = 'WSL:' .. WSL_DISTRO
 config.default_prog = { 'bash', '-l' }
 
@@ -254,55 +336,13 @@ config.exit_behavior_messaging = 'Brief'
 
 -- 可选：保留 WSL 域定义（用于切换回 WSL 模式）
 config.wsl_domains = {
-  { name = 'WSL:' .. WSL_DISTRO, distribution = WSL_DISTRO, default_cwd = '/home/lenovo' }
+  { name = 'WSL:' .. WSL_DISTRO, distribution = WSL_DISTRO, default_cwd = WSL_HOME }
 }
 
 -- ── 标签栏 ──
 config.use_fancy_tab_bar = true
 config.tab_bar_at_bottom = true
 config.hide_tab_bar_if_only_one_tab = false
-
-local function short_path_display(path_str)
-  if not path_str or path_str == '' then return '~' end
-  local norm = path_str:gsub('\\', '/')
-  local parts = {}
-  for part in norm:gmatch('[^/]+') do
-    table.insert(parts, part)
-  end
-  if #parts == 0 then return '~' end
-  if #parts <= 3 then
-    return norm:sub(-44)
-  end
-  return parts[#parts - 2] .. '/' .. parts[#parts - 1] .. '/' .. parts[#parts]
-end
-
-local function domain_label(domain_name, path_hint)
-  local d = (domain_name or ''):lower()
-  if d:find('wsl', 1, true) then
-    return 'WSL'
-  end
-  -- 兜底：某些情况下 domain 仍是 local，但路径是 unix 形态，实际在 WSL 会话中
-  if d == 'local' and type(path_hint) == 'string' and path_hint:match('^/') then
-    return 'WSL'
-  end
-  if d:find('ssh', 1, true) then
-    return 'SSH'
-  end
-  return 'WIN'
-end
-
-local function display_path_for_domain(path_str, domain_name)
-  if not path_str or path_str == '' then return '~' end
-  local label = domain_label(domain_name, path_str)
-  if label == 'WSL' then
-    -- 某些场景下 cwd 仍可能给到 Windows 盘符路径；转换为 WSL 习惯路径，避免误判“没同步”。
-    local drv, rest = path_str:match('^([A-Za-z]):/(.*)$')
-    if drv and rest then
-      return '/mnt/' .. drv:lower() .. '/' .. rest
-    end
-  end
-  return path_str
-end
 
 -- 统一处理 pane:get_current_working_dir() 的不同返回形态（URL/table）
 local function normalize_cwd(uri)
@@ -330,63 +370,31 @@ local function normalize_cwd(uri)
   return s
 end
 
-local function shell_quote_single(s)
-  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+local function pane_cwd(pane, fallback)
+  local ok, path = pcall(function()
+    return normalize_cwd(pane:get_current_working_dir())
+  end)
+  if ok and path ~= '' then return path end
+  return fallback
 end
 
-local function to_wsl_cwd(path_str)
-  if not path_str or path_str == '' then return '/home/lenovo' end
-  local p = tostring(path_str):gsub('\\', '/')
-  local drv, rest = p:match('^([A-Za-z]):/(.*)$')
-  if drv and rest then
-    return '/mnt/' .. drv:lower() .. '/' .. rest
-  end
-  return p
-end
-
-local function split_with_current_context(window, pane, direction)
-  local cwd = '/home/lenovo'
-  local pane_domain = 'local'
-  pcall(function()
-    local dn = pane:get_domain_name()
-    if dn and dn ~= '' then
-      pane_domain = dn
-    end
-  end)
-  pcall(function()
-    local uri = pane:get_current_working_dir()
-    local resolved = normalize_cwd(uri)
-    if resolved and resolved ~= '' then
-      cwd = resolved
-    end
-  end)
-  local split_direction = direction
-  if direction == 'Down' then
-    split_direction = 'Bottom'
-  elseif direction == 'Up' then
-    split_direction = 'Top'
-  end
-
-  local split_domain = 'CurrentPaneDomain'
-  local split_cwd = cwd
-  local split_args = nil
-
-  if domain_label(pane_domain, cwd) == 'WSL' then
-    -- 当前环境里 WSL pane 的 cwd 回报并不稳定，分屏时会错误回落到 Windows 路径；
-    -- 这里优先保证新分屏稳定进入 WSL home，而不是继续继承一个不可信的 cwd。
-    split_cwd = '/home/lenovo'
-    split_args = { 'bash', '-lc', 'cd /home/lenovo && exec bash -l' }
-  else
-    split_cwd = cwd
-    split_args = nil
-  end
-
-  pane:split {
-    direction = split_direction,
-    domain = split_domain,
-    cwd = split_cwd,
-    args = split_args,
+local split_directions = { Down = 'Bottom', Up = 'Top' }
+local function split_with_current_context(pane, direction)
+  local ok, domain = pcall(function() return pane:get_domain_name() end)
+  domain = ok and domain and domain ~= '' and domain:lower() or 'local'
+  local cwd = pane_cwd(pane, WSL_HOME)
+  local options = {
+    direction = split_directions[direction] or direction,
+    domain = 'CurrentPaneDomain',
+    cwd = cwd,
   }
+
+  -- WSL can report a Windows path. Preserve the fixed home for new WSL panes.
+  if domain:find('wsl', 1, true) or (domain == 'local' and cwd:match('^/')) then
+    options.cwd = WSL_HOME
+    options.args = { 'bash', '-lc', 'cd ' .. WSL_HOME .. ' && exec bash -l' }
+  end
+  pane:split(options)
 end
 
 local last_window_scheme = {}
@@ -436,17 +444,7 @@ wezterm.on('update-status', function(window, pane)
     if ws and ws ~= '' then workspace_name = ws end
   end)
 
-  local cwd_str = ''
-  local pane_domain = 'local'
-  pcall(function()
-    local uri = pane:get_current_working_dir()
-    cwd_str = normalize_cwd(uri)
-  end)
-  pcall(function()
-    local dn = pane:get_domain_name()
-    if dn and dn ~= '' then pane_domain = dn end
-  end)
-
+  local cwd_str = pane_cwd(pane, '')
   local want_scheme = scheme_for_path(cwd_str)
   local wid = '_'
   pcall(function() wid = tostring(window:window_id()) end)
@@ -537,10 +535,10 @@ config.keys = {
   { key = 'r', mods = 'CTRL|SHIFT', action = act.ReloadConfiguration },
   -- 分屏
   { key = 'l', mods = 'CTRL|SHIFT', action = wezterm.action_callback(function(window, pane)
-    split_with_current_context(window, pane, 'Right')
+    split_with_current_context(pane, 'Right')
   end) },
   { key = 'Enter', mods = 'CTRL|SHIFT', action = wezterm.action_callback(function(window, pane)
-    split_with_current_context(window, pane, 'Down')
+    split_with_current_context(pane, 'Down')
   end) },
   { key = 'w', mods = 'CTRL|SHIFT', action = act.CloseCurrentPane({ confirm = false }) },
   { key = 'LeftArrow', mods = 'CTRL|SHIFT', action = act.ActivatePaneDirection('Left') },
@@ -582,9 +580,9 @@ config.keys = {
     end
     
     list_text = list_text .. '【预设工作区】\n'
-    list_text = list_text .. '  c. coding\n'
-    list_text = list_text .. '  d. docs\n'
-    list_text = list_text .. '  s. server\n'
+    for _, preset in ipairs(workspace_presets) do
+      list_text = list_text .. '  ' .. preset[1] .. '. ' .. preset[2] .. '\n'
+    end
     list_text = list_text .. '\n输入名称或编号切换/创建工作区：'
     
     -- 使用 PromptInputLine 让用户输入
@@ -594,22 +592,7 @@ config.keys = {
         action = wezterm.action_callback(function(win, p, line)
           if not line or line == '' then return end
           
-          -- 解析输入
-          local workspace_name = line
-          local num = tonumber(line)
-          
-          -- 如果是数字，对应已保存的工作区
-          if num and num > 0 and num <= #saved then
-            workspace_name = saved[num]
-          -- 预设快捷方式
-          elseif line == 'c' or line == 'C' then
-            workspace_name = 'coding'
-          elseif line == 'd' or line == 'D' then
-            workspace_name = 'docs'
-          elseif line == 's' or line == 'S' then
-            workspace_name = 'server'
-          end
-          
+          local workspace_name = workspace_choice(saved, line)
           -- 尝试恢复目录并切换
           local saved_cwd = restore_workspace_layout(workspace_name)
           if saved_cwd then
@@ -633,9 +616,9 @@ config.keys = {
       if line then
         -- 先解析静态别名，未匹配时直接使用输入值
         local projects = {
-          ['obsidian'] = '/home/lenovo/project/Obsidian',
-          ['wezterm'] = '/mnt/e/WezTerm',
-          ['dotfiles'] = '/home/lenovo/project/dotfiles',
+          ['obsidian'] = WSL_HOME .. '/project/Obsidian',
+          ['wezterm'] = WSL_HOME .. '/project/wezterm-config',
+          ['dotfiles'] = WSL_HOME .. '/project/dotfiles',
         }
         local target_dir = projects[line] or line
         
@@ -649,21 +632,14 @@ config.keys = {
   } },
   -- 手动刷新 Git 分支（零轮询，按一次查一次）
   { key = 'g', mods = 'CTRL|SHIFT', action = wezterm.action_callback(function(window, pane)
-    local cwd_str = ''
-    pcall(function()
-      local uri = pane:get_current_working_dir()
-      cwd_str = normalize_cwd(uri)
-    end)
+    local cwd_str = pane_cwd(pane, '')
     pcall(function() refresh_git_branch(cwd_str, true) end)
     pcall(function()
       window:toast_notification('WezTerm', 'Git 分支已手动刷新：' .. (git_cache.branch or '-'), nil, 1200)
     end)
   end) },
   -- 手动记录当前工作区元数据
-  { key = 'S', mods = 'CTRL|SHIFT|ALT', action = wezterm.action_callback(function()
-    save_workspace_layout()
-    wezterm.log_info('工作区信息已记录')
-  end) },
+  { key = 'S', mods = 'CTRL|SHIFT|ALT', action = wezterm.action_callback(save_workspace_layout) },
   -- ═══════════════════════════════════════════════════════════
   -- 第四优先级：工作区式会话管理
   -- ═══════════════════════════════════════════════════════════
@@ -681,13 +657,7 @@ config.keys = {
     window:perform_action(act.SwitchToWorkspace { name = saved[1] }, pane)
   end) },
   -- 记录元数据后关闭当前窗口；普通 GUI 会话不承诺像 tmux 一样后台持久化
-  { key = 'D', mods = 'CTRL|SHIFT', action = wezterm.action_callback(function(window, pane)
-    -- 先记录当前工作区元数据
-    save_workspace_layout()
-    wezterm.log_info('工作区信息已记录，正在关闭窗口')
-    -- 关闭当前窗口；是否仍有后台会话取决于 mux server 的运行方式
-    window:perform_action(act.CloseCurrentWindow { confirm = false }, pane)
-  end) },
+  { key = 'D', mods = 'CTRL|SHIFT', action = wezterm.action_callback(save_and_close) },
   -- 新建独立会话窗口（不共享当前会话）
   { key = 'N', mods = 'CTRL|SHIFT|ALT', action = act.SpawnWindow },
 }
@@ -714,9 +684,9 @@ local function make_context_menu()
       if id == 'cancel' then
         return
       elseif id == 'split_r' then
-        split_with_current_context(window, pane, 'Right')
+        split_with_current_context(pane, 'Right')
       elseif id == 'split_d' then
-        split_with_current_context(window, pane, 'Down')
+        split_with_current_context(pane, 'Down')
       elseif id == 'close_p' then
         window:perform_action(act.CloseCurrentPane { confirm = false }, pane)
       elseif id == 'fullscreen' then
@@ -740,8 +710,7 @@ local function make_context_menu()
       elseif id == 'ws_list' then
         window:perform_action(act.ShowLauncherArgs { flags = 'WORKSPACES' }, pane)
       elseif id == 'ws_detach' then
-        save_workspace_layout()
-        window:perform_action(act.CloseCurrentWindow { confirm = false }, pane)
+        save_and_close(window, pane)
       elseif id == 'new_win' then
         window:perform_action(act.SpawnWindow, pane)
       end
@@ -758,13 +727,7 @@ config.mouse_bindings = {
 -- ── 多路复用 / SSH（可选）──
 -- 注意：当前 WezTerm 版本无 config.mux_enabled 字段；勿使用无效项，否则会整份配置报错。
 -- 本仓库未配置独立 mux server；需要持久会话时优先使用 tmux，或按所装版本文档另行配置 mux domain。
-config.ssh_domains = {
-  -- {
-  --   name = 'myserver',
-  --   remote_address = 'user@192.168.1.100:22',
-  --   ssh_option = { identity_file = '~/.ssh/id_rsa' },
-  -- },
-}
+config.ssh_domains = {}
 
 -- ── 其它 ──
 config.audible_bell = 'Disabled'
